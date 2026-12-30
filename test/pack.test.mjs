@@ -42,6 +42,53 @@ test('assigns every chunk once across multi-digit page numbers', () => {
   assert.equal(manifest.pages[9].name, 'page-010.md');
 });
 
+test('compact keeps file order, charges each UTF-8 label once per page and repeats it across pages', () => {
+  const files = [file('я', 'β', 'γ', 'δ'), file('b', 'ζ')];
+  const compact = { compact: true };
+  const one = pack(files, 500, compact);
+  assert.equal(one.render(0), 'M я\n@-1 +1\n-old\n+β\n@-9 +9\n-old\n+γ\n@-17 +17\n-old\n+δ\nM b\n@-1 +1\n-old\n+ζ\n');
+  const budget = one.manifest.minimumBytes;
+  const split = pack(files, budget, compact);
+  assert.equal(split.manifest.pages.length, 4);
+  for (const [i, page] of split.manifest.pages.entries()) {
+    assert.equal(page.bytes, Buffer.byteLength(split.render(i)));
+    assert.ok(page.bytes <= budget);
+    assert.ok(split.render(i).startsWith('M ' + page.chunks[0].path + '\n'));
+    assert.equal(page.name, 'page-00' + (i + 1) + '.txt');
+  }
+  assert.equal(pack(files, budget - 1, compact).manifest.oversized.length, 1);
+  const exact = Buffer.byteLength(one.render(0));
+  assert.equal(pack(files, exact, compact).manifest.pages.length, 1);
+  assert.equal(pack(files, exact - 1, compact).manifest.pages.length, 2);
+});
+
+test('compact runs preserve signs, blank lines, file-like text, CR, Unicode and EOF markers', () => {
+  const raw = ['-old', '++', '', ' x  ', '@-2 +3', 'M file', 'a\u2028+b', '🌻\r'];
+  for (const sign of ['+', '-']) {
+    const header = sign === '+' ? '@@ -0,0 +1,8 @@' : '@@ -1,8 +0,0 @@';
+    const pos = sign === '+' ? '@-0 +1' : '@-1 +0';
+    const lines = raw.map(s => sign + s + '\n').join('');
+    const changed = { ...file('x'), patch: header + ' function example\n' + lines };
+    const render = () => pack([changed], 1000, { compact: true }).render(0);
+    assert.equal(render(), 'M x\n' + pos + ' | ' + sign + '8 lines\n' + raw.join('\n') + '\n');
+    changed.patch += '\\ No newline at end of file\n';
+    assert.equal(render(), 'M x\n' + pos + '\n' + lines + '\\ No newline at end of file\n');
+  }
+});
+
+test('compact metadata includes unusual modes, renames, binary files and secret exclusions', () => {
+  const files = [
+    { path: 'new', oldPath: 'old', status: 'R', before: '100644', after: '100755', patch: '' },
+    { path: 'link', status: 'A', before: '000000', after: '120000', patch: '@@ -0,0 +1 @@\n+dest\n' },
+    { path: 'pic', status: 'D', patch: 'Binary files a/pic and /dev/null differ\n' },
+    { ...file('safe', 'secret'), oldPath: '.env', status: 'R' }
+  ];
+  const { manifest, render } = pack(files, 500, { compact: true });
+  assert.equal(manifest.excluded.length, 1);
+  assert.equal(render(0), 'R old → new (mode 100644 → 100755)\nMetadata change or empty file.\n' +
+    'A link (mode 120000)\n@-0 +1\n+dest\nD pic\nBinary change (content omitted).\n');
+});
+
 test('filters sensitive names on both sides of a rename and refuses control characters', () => {
   const files = [file('d/.env.prod', 'x'), file('TEST.PEM', 'x'),
     { ...file('safe', 'x'), oldPath: '.npmrc', status: 'R' },

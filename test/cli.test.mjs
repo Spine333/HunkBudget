@@ -116,8 +116,54 @@ test('preflights all pages, preserves whole hunks and refuses to overwrite a dir
   });
   assert.equal(output[0], preview.stdout);
   assert.match(output[1], /🌲/);
+  const second = ok(...args, '--page', '2');
+  assert.equal(second.stdout, output[1]);
+  assert.match(second.stderr, /Page 2\/2/);
+  assert.match(fail(...args, '--page', '3').stderr, /Page count: 2/);
+  const stats = JSON.parse(ok(...args, '--stats').stdout);
+  assert.equal(stats.pageCount, 2);
+  assert.equal(stats.firstPage.chunks, 1);
+  assert.equal(stats.firstPage.bytes, Buffer.byteLength(output[0]));
+  assert.equal(stats.allPages.chunks, 2);
+  assert.equal(stats.allPages.bytes, Buffer.byteLength(output.join('')));
+  assert.equal(stats.allPages.savedBytes, stats.patchBytes - stats.allPages.bytes);
+  assert.ok(stats.allPages.savedPercent < 0);
   fail(...args, '--pages', 'out');
   assert.equal(readFileSync(path('out/page-001.md'), 'utf8'), preview.stdout);
+});
+
+test('stats compare eligible patch bytes and never include paths, bodies or excluded savings', t => {
+  const { git, ok, write } = fixture(t);
+  write('a.txt', 'Привет 🌺\n');
+  write('.env', 'sensitive-value\n');
+  git('add', '.');
+  const raw = git('diff', '--cached', '--no-color', '--', 'a.txt') + '\n';
+  const text = ok('--stats', '--staged').stdout;
+  assert.doesNotMatch(text, /sensitive-value|Привет|a\.txt|\.env/);
+  const stats = JSON.parse(text);
+  assert.equal(stats.excludedFiles, 1);
+  assert.equal(stats.patchBytes, Buffer.byteLength(raw));
+  assert.deepEqual(stats.firstPage, stats.allPages);
+  const bytes = Buffer.byteLength(ok('--staged', '--', 'a.txt').stdout);
+  assert.equal(stats.allPages.bytes, bytes);
+  assert.equal(stats.allPages.savedPercent,
+    Number((100 * (stats.patchBytes - bytes) / stats.patchBytes).toFixed(2)));
+});
+
+test('empty and blocked output never report a saving', t => {
+  const { git, ok, write } = fixture(t);
+  const empty = JSON.parse(ok('--stats').stdout);
+  assert.equal(empty.patchBytes, 0);
+  assert.equal(empty.allPages, null);
+  write('short', 'a\n');
+  write('long', 'b'.repeat(200) + '\n');
+  git('add', '.');
+  const blocked = JSON.parse(ok('--stats', '-b', '100').stdout);
+  assert.equal(blocked.oversizedChunks, 1);
+  assert.equal(blocked.pageCount, 0);
+  assert.ok(blocked.minimumBytes > 100);
+  assert.equal(blocked.firstPage, null);
+  assert.equal(blocked.allPages, null);
 });
 
 test('keeps both patches when a file becomes a symlink in the index', t => {
@@ -135,7 +181,83 @@ test('keeps both patches when a file becomes a symlink in the index', t => {
 test('rejects conflicting modes and invalid limits', t => {
   const { fail } = fixture(t);
   for (const args of [['--staged', '--unstaged'], ['--list', '--pages', 'dir'], ['-b', '0'],
-    ['-b', '2.5'], ['--context', '101'], ['--unknown']]) {
+    ['-b', '2.5'], ['--context', '101'], ['--unknown'], ['--page', '0'],
+    ['--page', '1', '--list'], ['--stats', '--pages', 'out'], ['--list', '--stats']]) {
     assert.match(fail(...args).stderr, /hunkbudget:/);
   }
+});
+
+test('compact defaults to zero context, supports explicit context and exact page measurements', t => {
+  const { git, write, ok, fail, list, path } = fixture(t);
+  write('file', 'start\nold\nmiddle\nmore\nagain\nold\nend\n');
+  git('add', 'file');
+  git('commit', '-qm', 'initial');
+  write('file', 'start\nnew\nmiddle\nmore\nagain\nnew\nend\n');
+  const result = ok('--compact');
+  assert.equal(result.stdout, 'M file\n@-2 +2\n-old\n+new\n@-6 +6\n-old\n+new\n');
+  assert.equal(result.stderr, '');
+  assert.match(ok('-U', '1', '--compact').stdout, / start\n-old\n\+new\n middle\n/);
+  const plan = list('--compact');
+  const budget = String(plan.minimumBytes);
+  const args = ['--compact', '-b', budget];
+  const stats = JSON.parse(ok(...args, '--stats').stdout);
+  assert.equal(stats.pageCount, 2);
+  assert.equal(stats.allPages.chunks, 2);
+  const pages = [ok(...args), ok(...args, '--page', '2')];
+  assert.equal(stats.allPages.bytes, Buffer.byteLength(pages.map(p => p.stdout).join('')));
+  ok(...args, '--pages', 'saved');
+  for (const [i, p] of pages.entries()) {
+    assert.equal(p.stderr, 'Page ' + (i + 1) + '/2\n');
+    assert.equal(readFileSync(path('saved/page-00' + (i + 1) + '.txt'), 'utf8'), p.stdout);
+  }
+  assert.match(fail('--compact', '-b', String(plan.minimumBytes - 1), '--snapshot', 'bad').stderr,
+    /too large/);
+  assert.equal(existsSync(path('bad')), false);
+});
+
+test('snapshots recheck changed files, report absent paths and never suppress exclusions', t => {
+  const { git, ok, write, list, path } = fixture(t);
+  for (const name of ['a', 'b', 'c']) write(name, 'base\n');
+  git('add', '.');
+  git('commit', '-qm', 'initial');
+  for (const name of ['a', 'b', 'c', '.env']) write(name, 'never-in-snapshot\n');
+  git('add', '.env');
+  const first = ok('--compact', '--snapshot', 'first.json');
+  assert.match(first.stdout, /never-in-snapshot/);
+  const saved = readFileSync(path('first.json'), 'utf8');
+  assert.doesNotMatch(saved, /never-in-snapshot|base|\.env/);
+  assert.equal(JSON.parse(saved).files.length, 3);
+  const args = ['--compact', '--since', 'first.json'];
+  const same = ok(...args);
+  assert.equal(same.stdout, '');
+  assert.match(same.stderr, /Unchanged patches: 3/);
+  assert.match(same.stderr, /Excluded 1/);
+  write('b', 'update\n');
+  write('c', 'base\n');
+  const next = ok(...args, '--snapshot', 'next.json');
+  assert.equal(next.stdout, 'M b\n@-1 +1\n-base\n+update\n');
+  assert.match(next.stderr, /No longer.*"c"/);
+  assert.deepEqual(list(...args).delta, { absent: ['c'], unchangedFiles: 1 });
+  const stats = JSON.parse(ok(...args, '--stats').stdout);
+  assert.equal(stats.absentFiles, 1);
+  assert.equal(stats.unchangedFiles, 1);
+  assert.equal(stats.excludedFiles, 1);
+  assert.equal(stats.totalChunks, 1);
+  assert.equal(ok('--compact', '--since', 'next.json').stdout, '');
+  assert.equal(readFileSync(path('first.json'), 'utf8'), saved);
+});
+
+test('snapshots do not overwrite files or allow a different review scope', t => {
+  const { ok, git, write, fail } = fixture(t);
+  write('a', 'v1\n');
+  git('add', 'a');
+  ok('--compact', '--snapshot', 'state');
+  assert.match(fail('--compact', '--snapshot', 'state').stderr, /already exists/);
+  assert.match(fail('--snapshot', 'state', '--pages', 'saved').stderr, /already exists/);
+  for (const args of [[], ['--compact', '-U', '1'], ['--compact', '--staged'], ['--compact', '--', 'a']]) {
+    assert.match(fail('--since', 'state', ...args).stderr, /scope differs/);
+  }
+  write('invalid', 'invalid content');
+  assert.match(fail('--since', 'invalid').stderr, /Invalid HunkBudget snapshot/);
+  assert.match(fail('--snapshot', 'state2', '--stats').stderr, /Use --snapshot/);
 });
