@@ -1,0 +1,14 @@
+{
+  "name": "hunkbudget",
+  "version": "0.1.0",
+  "description": "Split Git changes into byte-bounded Markdown review pages without cutting diff hunks.",
+  "license": "MIT",
+  "author": "Spine333",
+  "repository": "github:Spine333/HunkBudget",
+  "type": "module",
+  "bin": { "hunkbudget": "bin/hunkbudget.mjs" },
+  "files": ["bin", "lib", "README.ru.md"],
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test" },
+  "keywords": ["git", "code-review", "diff", "context", "markdown", "codex"]
+}
